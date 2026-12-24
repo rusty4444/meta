@@ -23,6 +23,11 @@ const (
 	mailboxResubscribeEchoWindow    = 5 * time.Second
 )
 
+type readReceiptKey struct {
+	threadKey int64
+	contactID int64
+}
+
 type mailboxResnapshotState struct {
 	sync.Mutex
 	session      uint64
@@ -35,6 +40,7 @@ type mailboxResnapshotState struct {
 	last         time.Time
 	backoff      time.Duration
 	lastActivity map[int64]int64
+	lastReceipts map[readReceiptKey]int64
 	echoCursor   string
 	echoUntil    time.Time
 }
@@ -144,6 +150,41 @@ func (st *mailboxResnapshotState) commitActivity(changed map[int64]int64) {
 	for threadKey, ts := range changed {
 		if ts > st.lastActivity[threadKey] {
 			st.lastActivity[threadKey] = ts
+		}
+	}
+}
+
+// advancedReceipts returns the read receipts that moved forward since the last snapshot
+// in threads that aren't in skipThreads. Other users reading a thread doesn't change
+// its last activity timestamp, so those threads look unchanged in a snapshot.
+func (st *mailboxResnapshotState) advancedReceipts(receipts []*table.LSUpdateReadReceipt, skipThreads map[int64]int64) []*table.LSUpdateReadReceipt {
+	st.Lock()
+	defer st.Unlock()
+	var advanced []*table.LSUpdateReadReceipt
+	for _, receipt := range receipts {
+		if _, skip := skipThreads[receipt.ThreadKey]; skip {
+			continue
+		}
+		if receipt.ReadWatermarkTimestampMs > st.lastReceipts[readReceiptKey{receipt.ThreadKey, receipt.ContactId}] {
+			advanced = append(advanced, receipt)
+		}
+	}
+	return advanced
+}
+
+func (st *mailboxResnapshotState) updateReceipts(receipts []*table.LSUpdateReadReceipt) {
+	if len(receipts) == 0 {
+		return
+	}
+	st.Lock()
+	defer st.Unlock()
+	if st.lastReceipts == nil {
+		st.lastReceipts = make(map[readReceiptKey]int64, len(receipts))
+	}
+	for _, receipt := range receipts {
+		key := readReceiptKey{receipt.ThreadKey, receipt.ContactId}
+		if receipt.ReadWatermarkTimestampMs > st.lastReceipts[key] {
+			st.lastReceipts[key] = receipt.ReadWatermarkTimestampMs
 		}
 	}
 }
@@ -300,12 +341,16 @@ func (c *Client) resnapshotMailbox(gen uint64) {
 		for key := range changed {
 			changedKeys = append(changedKeys, key)
 		}
+		snapshotReceipts := tbl.LSUpdateReadReceipt
+		receipts := c.mailboxResnapshot.advancedReceipts(snapshotReceipts, changed)
 		zerolog.Ctx(ctx).Debug().
 			Int("thread_count", len(tbl.LSDeleteThenInsertThread)).
 			Ints64("changed_threads", changedKeys).
+			Int("advanced_receipts", len(receipts)).
 			Msg("Resnapshotted mailbox")
 		if len(changed) > 0 {
 			filterTableThreads(tbl, changed)
+			tbl.LSUpdateReadReceipt = append(tbl.LSUpdateReadReceipt, receipts...)
 			tbl.LSExecuteFirstBlockForSyncTransactionV4 = nil
 			tbl.LSExecuteFirstBlockForSyncTransaction = nil
 			tbl.LSExecuteFinallyBlockForSyncTransaction = nil
@@ -316,6 +361,9 @@ func (c *Client) resnapshotMailbox(gen uint64) {
 			}
 			c.mailboxResnapshot.commitActivity(changed)
 		} else {
+			if len(receipts) > 0 {
+				c.HandleEvent(ctx, &table.LSTable{LSUpdateReadReceipt: receipts})
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -323,6 +371,7 @@ func (c *Client) resnapshotMailbox(gen uint64) {
 				c.mailboxResnapshot.expectEcho(cursor)
 			}
 		}
+		c.mailboxResnapshot.updateReceipts(snapshotReceipts)
 		snapshotOK = true
 		return nil
 	})
